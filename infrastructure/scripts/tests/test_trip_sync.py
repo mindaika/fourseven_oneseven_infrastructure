@@ -755,6 +755,7 @@ class SyncTests(unittest.TestCase):
         git("config", "user.name", "t", cwd=w)
         (w / "trip-tracker.md").write_text(pinned(TRACKER))
         (w / "budget.md").write_text("# budget v1\n")
+        (w / "concord.md").write_text("# concord v1\n")
         self.commit("v1")
         git("clone", "-q", "origin.git", "checkout", cwd=t)
         (t / "key").write_text("dummy")            # local remote: ssh unused
@@ -801,13 +802,14 @@ class SyncTests(unittest.TestCase):
     def test_publish_generate_and_route(self):
         self.assertEqual(self.run_sync(), 0)
         self.assertEqual(self.pub("budget.md"), "# budget v1\n")
+        self.assertEqual(self.pub("concord.md"), "# concord v1\n")
         wps = json.loads(self.pub("waypoints.json"))
         self.assertIn("Bravo, OR", [w["name"] for w in wps["waypoints"]])
         route = json.loads(self.pub("route.json"))
         self.assertTrue(route["complete"])
         self.assertEqual(len(route["legs"]), 3)
         self.assertIsNone(json.loads(self.pub("waypoints-status.json"))["held"])
-        for f in ("budget.md", "waypoints.json", "waypoints-status.json", "route.json"):
+        for f in ("budget.md", "concord.md", "waypoints.json", "waypoints-status.json", "route.json"):
             self.assertEqual(oct((self.tmp / "pub" / f).stat().st_mode & 0o777), "0o600")
 
     def test_routing_off_sends_nothing_to_osrm(self):
@@ -873,6 +875,29 @@ class SyncTests(unittest.TestCase):
         self.assertNotEqual(self.run_sync(), 0)
         self.assertEqual(self.pub("budget.md"), "# budget v1\n")
         self.assertIn("not a regular file", self.log())
+
+    def test_new_doc_list_republishes_same_commit(self):
+        # A release that adds a document must publish it even when the old
+        # release already published the current commit.
+        self.run_sync()
+        state = self.tmp / "state" / "published-commit"
+        commit = state.read_text().split()[0]
+        state.write_text(commit + "\n")      # the old release's record: a bare commit hash
+        (self.tmp / "pub" / "concord.md").unlink()
+        self.assertEqual(self.run_sync(), 0)
+        self.assertEqual(self.pub("concord.md"), "# concord v1\n")
+        self.assertEqual(self.run_sync(), 0)                           # then idle again
+        self.assertEqual(self.log().count("published"), 2)
+
+    def test_missing_doc_rejects_whole_commit(self):
+        self.run_sync()
+        (self.tmp / "work" / "budget.md").write_text("# budget v2\n")
+        (self.tmp / "work" / "concord.md").unlink()
+        self.commit("drop guide")
+        self.assertNotEqual(self.run_sync(), 0)
+        self.assertEqual(self.pub("budget.md"), "# budget v1\n")   # held back too
+        self.assertEqual(self.pub("concord.md"), "# concord v1\n")
+        self.assertIn("concord.md is missing", self.log())
 
 
 if __name__ == "__main__":

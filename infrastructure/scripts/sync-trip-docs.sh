@@ -35,7 +35,7 @@ STATE_DIR="${TRIP_DOCS_STATE_DIR:-$HOME/.local/state/sync-trip-docs}"
 # the personal key.
 SSH_KEY="${TRIP_DOCS_SSH_KEY:-$HOME/.ssh/expert-spoon-deploy}"
 
-DOCS=(trip-tracker.md budget.md)
+DOCS=(trip-tracker.md budget.md concord.md)
 # Published when present in the repo; also validated by trip_route.py.
 TRACKER_TOOL="$SCRIPT_DIR/trip_tracker.py"
 ROUTE_TOOL="$SCRIPT_DIR/trip_route.py"
@@ -66,9 +66,12 @@ fi
 commit="$(git -C "$REPO" rev-parse --verify -q origin/main^{commit})"
 
 # Nothing new since the last publish, or a commit already rejected (logged
-# once, not every run).
+# once, not every run). The record is the commit plus the document list, so a
+# release that publishes a new document republishes the current commit
+# instead of skipping it as already done.
 last_file="$STATE_DIR/published-commit"
 rejected_file="$STATE_DIR/rejected-commit"
+state_key="$commit ${DOCS[*]}"
 status=0
 
 # Two kinds of failure, kept apart:
@@ -82,7 +85,7 @@ status=0
 # `set -e`, so every command that can fail is checked explicitly.
 reject() {
     echo "$(ts) rejected ${commit:0:7}: $1"
-    echo "$commit" >"$rejected_file" || echo "$(ts) failed: could not record rejection"
+    echo "$state_key" >"$rejected_file" || echo "$(ts) failed: could not record rejection"
     status=1
 }
 fail() {
@@ -129,7 +132,7 @@ publish() {
     local doc i
     local -a names=() paths=()
     for f in "$last_file" "$rejected_file"; do
-        if [ -f "$f" ] && [ "$(cat "$f")" = "$commit" ]; then
+        if [ -f "$f" ] && [ "$(cat "$f")" = "$state_key" ]; then
             return 0
         fi
     done
@@ -145,7 +148,7 @@ publish() {
             || { fail "publishing ${names[$i]}"; return 0; }
     done
     staged=()
-    if ! echo "$commit" >"$last_file"; then
+    if ! echo "$state_key" >"$last_file"; then
         fail "recording the published commit"; return 0
     fi
     # Commit hash only: commit messages are repo-controlled text.
