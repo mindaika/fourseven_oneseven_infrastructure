@@ -639,7 +639,8 @@
 - id: bedroom_switch_gestures
   alias: Bedroom Switch Gestures
   description: 'Inovelli bedroom switch: hold down = off (overrides the binding''s
-    release-to-8%), double down = off, double up = 100%'
+    release-to-8%), double down = off, double up = 100%; config button
+    1x/2x/3x = fan speed 1/2/3, hold = fan off'
   triggers:
   - trigger: event
     event_type: zha_event
@@ -659,6 +660,30 @@
       device_ieee: f0:44:d3:ff:fe:6d:1a:ac
       command: button_2_double
     id: full
+  - trigger: event
+    event_type: zha_event
+    event_data:
+      device_ieee: f0:44:d3:ff:fe:6d:1a:ac
+      command: button_3_press
+    id: fan_1
+  - trigger: event
+    event_type: zha_event
+    event_data:
+      device_ieee: f0:44:d3:ff:fe:6d:1a:ac
+      command: button_3_double
+    id: fan_2
+  - trigger: event
+    event_type: zha_event
+    event_data:
+      device_ieee: f0:44:d3:ff:fe:6d:1a:ac
+      command: button_3_triple
+    id: fan_3
+  - trigger: event
+    event_type: zha_event
+    event_data:
+      device_ieee: f0:44:d3:ff:fe:6d:1a:ac
+      command: button_3_hold
+    id: fan_off
   conditions: []
   actions:
   - choose:
@@ -687,6 +712,40 @@
           - light.inovelli_vzm31_sn
         data:
           brightness: 255
+    - conditions:
+      - condition: trigger
+        id: fan_1
+      sequence:
+      - action: fan.set_percentage
+        target:
+          entity_id: fan.inovelli_vzm36_fan
+        data:
+          percentage: 33
+    - conditions:
+      - condition: trigger
+        id: fan_2
+      sequence:
+      - action: fan.set_percentage
+        target:
+          entity_id: fan.inovelli_vzm36_fan
+        data:
+          percentage: 66
+    - conditions:
+      - condition: trigger
+        id: fan_3
+      sequence:
+      - action: fan.set_percentage
+        target:
+          entity_id: fan.inovelli_vzm36_fan
+        data:
+          percentage: 100
+    - conditions:
+      - condition: trigger
+        id: fan_off
+      sequence:
+      - action: fan.turn_off
+        target:
+          entity_id: fan.inovelli_vzm36_fan
   mode: queued
   max: 5
 - id: spring_equinox_yard
@@ -860,22 +919,48 @@
   mode: single
 - id: '1786622400000'
   alias: Fan Speed LED Color
-  description: 'Color the Inovelli switch LED bar by ceiling fan speed: low=green,
-    medium=yellow, high=red'
+  description: 'Color the Inovelli switch LED bar by ceiling fan speed (light on or
+    off): low=green, medium=yellow, high=red; fan off = LED bar off while light is
+    off'
   triggers:
   - trigger: state
     entity_id: fan.inovelli_vzm36_fan
     attribute: percentage
-  conditions:
-  - condition: template
-    value_template: '{{ state_attr(''fan.inovelli_vzm36_fan'', ''percentage'') | float(0)
-      > 0 }}'
+  - trigger: state
+    entity_id: fan.inovelli_vzm36_fan
+    to: 'off'
+  conditions: []
   actions:
-  - action: number.set_value
-    target:
-      entity_id: number.inovelli_switch_default_all_led_on_color
-    data:
-      value: '{% set p = state_attr(''fan.inovelli_vzm36_fan'', ''percentage'') | float(0)
-        %}{{ 85 if p <= 34 else (42 if p <= 67 else 0) }}'
+  - variables:
+      p: '{{ state_attr(''fan.inovelli_vzm36_fan'', ''percentage'') | float(0) }}'
+  - if:
+    - condition: template
+      value_template: '{{ p > 0 and is_state(''fan.inovelli_vzm36_fan'', ''on'') }}'
+    then:
+    - variables:
+        hue: '{{ 85 if p <= 34 else (42 if p <= 67 else 0) }}'
+    - action: number.set_value
+      target:
+        entity_id:
+        - number.inovelli_switch_default_all_led_on_color
+        - number.inovelli_switch_default_all_led_off_color
+      data:
+        value: '{{ hue }}'
+    - action: number.set_value
+      target:
+        entity_id: number.inovelli_switch_default_all_led_off_intensity
+      data:
+        value: 5
+    else:
+    - action: number.set_value
+      target:
+        entity_id: number.inovelli_switch_default_all_led_off_intensity
+      data:
+        value: 0
+    - action: number.set_value
+      target:
+        entity_id: number.inovelli_switch_default_all_led_on_color
+      data:
+        value: 170
   mode: queued
   max: 10
