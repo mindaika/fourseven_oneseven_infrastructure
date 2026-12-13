@@ -21,9 +21,9 @@ set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-# Overridable for testing.
-REPO="${TRIP_DOCS_REPO:-$SOURCE_DIR/expert-spoon}"
+# Deployed by install-trip-sync.sh into ~/.local/lib/trip-sync/current, so
+# paths don't depend on where this file lives. Overridable for testing.
+REPO="${TRIP_DOCS_REPO:-$HOME/Source/expert-spoon}"
 PUBLISH_DIR="${TRIP_DOCS_PUBLISH_DIR:-$HOME/.local/share/p2p2027-docs}"
 STATE_DIR="${TRIP_DOCS_STATE_DIR:-$HOME/.local/state/sync-trip-docs}"
 # Read-only deploy key for expert-spoon (GitHub repo Settings -> Deploy keys).
