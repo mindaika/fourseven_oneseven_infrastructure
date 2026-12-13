@@ -12,7 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY api/ ./api/
 
 # Runs unprivileged. compose.yaml overrides the uid to match the owner of the
-# bind-mounted expert-spoon checkout, whose files are private (mode 600).
+# bind-mounted publish directory, whose files sync-trip-docs.sh writes with
+# mode 600.
 RUN useradd --create-home --uid 10001 appuser
 USER appuser
 
