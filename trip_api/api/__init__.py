@@ -23,6 +23,7 @@ from .auth import AuthError, requires_auth
 DOCS = {
     "tracker": ("trip-tracker.md", "text/markdown"),
     "budget": ("budget.md", "text/markdown"),
+    "concord": ("concord.md", "text/markdown"),
     "waypoints": ("waypoints.json", "application/json"),
     "route": ("route.json", "application/json"),
     "status": ("waypoints-status.json", "application/json"),

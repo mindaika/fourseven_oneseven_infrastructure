@@ -136,7 +136,7 @@ services:
           cpus: '0.1'
           memory: 128M
 
-  # trip-api - P2P2027 trip documents (tracker, budget) for allowlisted users.
+  # trip-api - P2P2027 trip documents (tracker, budget, Concord guide) for allowlisted users.
   # Reads the copies that infrastructure/scripts/sync-trip-docs.sh (cron)
   # validates and publishes from expert-spoon; the repo itself isn't mounted. The host port is loopback-only, for the Vite dev
   # server (scripts/dev.sh); production traffic comes through nginx.
