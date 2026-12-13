@@ -1,7 +1,7 @@
 #!/bin/bash
-# Deploy the P2P2027 trip sync (sync-trip-docs.sh + trip_route.py) from a
-# MERGED commit into a versioned release folder, so cron never runs code from
-# this development checkout.
+# Deploy the P2P2027 trip sync (sync-trip-docs.sh, trip_tracker.py,
+# trip_route.py) from a MERGED commit into a versioned release folder, so cron
+# never runs code from this development checkout.
 #
 #   install-trip-sync.sh            deploy origin/main
 #   install-trip-sync.sh <commit>   deploy (or roll back to) an older commit;
@@ -23,8 +23,12 @@ INFRA="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BASE="$HOME/.local/lib/trip-sync"
 LIVE_WAYPOINTS="$HOME/.local/share/p2p2027-docs/waypoints.json"
 KEEP=5
+# Everything a release may contain. Older commits predate some of these
+# (trip_tracker.py), so only the ones present in the commit are archived, and
+# the release is then checked to contain every tool its own sync script runs.
 FILES=(infrastructure/scripts/sync-trip-docs.sh
        infrastructure/scripts/trip_route.py
+       infrastructure/scripts/trip_tracker.py
        infrastructure/scripts/tests)
 
 mkdir -p "$BASE/releases"
@@ -52,8 +56,18 @@ dest="$BASE/releases/$name"
 mkdir "$dest"
 deployed=0
 trap '[ "$deployed" = 1 ] || rm -rf "$dest"' EXIT
-git -C "$INFRA" archive "$commit" "${FILES[@]}" | tar -x -C "$dest" --strip-components=2
+present=()
+for f in "${FILES[@]}"; do
+    if [ -n "$(git -C "$INFRA" ls-tree --name-only "$commit" -- "$f")" ]; then present+=("$f"); fi
+done
+git -C "$INFRA" archive "$commit" "${present[@]}" | tar -x -C "$dest" --strip-components=2
 echo "$commit" >"$dest/COMMIT"
+[ -f "$dest/sync-trip-docs.sh" ] || { echo "${commit:0:7} has no sync-trip-docs.sh." >&2; exit 1; }
+# Tools the sync script runs, e.g. TRACKER_TOOL="$SCRIPT_DIR/trip_tracker.py".
+for tool in $(grep -oE '^[A-Z_]+_TOOL="\$SCRIPT_DIR/[A-Za-z0-9_.-]+"' "$dest/sync-trip-docs.sh" \
+              | sed -E 's|.*/([^/"]+)"$|\1|'); do
+    [ -f "$dest/$tool" ] || { echo "${commit:0:7}: sync-trip-docs.sh needs $tool, which isn't in the release." >&2; exit 1; }
+done
 
 echo "Testing ${commit:0:7} in $dest ..."
 if ! (cd "$dest" && python3 -I -m unittest discover -s tests >"$dest/test.log" 2>&1); then
