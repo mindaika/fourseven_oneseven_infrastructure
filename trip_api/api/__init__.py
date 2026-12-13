@@ -17,11 +17,14 @@ from flask import Flask, Response, abort, jsonify
 
 from .auth import AuthError, requires_auth
 
-# URL name -> file in the repo. A fixed map, so a request can never name an
-# arbitrary path (no traversal, no .git, no README).
+# URL name -> (published file, media type). A fixed map, so a request can
+# never name an arbitrary path. waypoints/route feed the map page; route.json
+# is built by trip_route.py on the host.
 DOCS = {
-    "tracker": "trip-tracker.md",
-    "budget": "budget.md",
+    "tracker": ("trip-tracker.md", "text/markdown"),
+    "budget": ("budget.md", "text/markdown"),
+    "waypoints": ("waypoints.json", "application/json"),
+    "route": ("route.json", "application/json"),
 }
 
 # Same limit as infrastructure/scripts/sync-trip-docs.sh.
@@ -85,13 +88,13 @@ def create_app() -> Flask:
                         name, current_user)
             return jsonify(error="forbidden",
                            detail="This account is not allowed to read the trip documents."), 403
-        filename = DOCS.get(name)
-        if filename is None:
+        if name not in DOCS:
             abort(404)
+        filename, mimetype = DOCS[name]
         text = _read_doc(docs_dir / filename)
         if text is None:
             abort(404)
-        return Response(text, mimetype="text/markdown",
+        return Response(text, mimetype=mimetype,
                         headers={"Cache-Control": "private, no-store"})
 
     @app.errorhandler(AuthError)
