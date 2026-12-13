@@ -96,7 +96,20 @@ FAILURE_BACKOFF_SECONDS = 30 * 60      # after a network failure
 TIME_BUDGET_SECONDS = 90               # per run; the rest is looked up next run
 SYNC_INTERVAL_MINUTES = 2              # cron interval, for the "places left" estimate
 NEARBY_PAD_DEGREES = 0.5               # search box around a day's route
-CACHE_FORMAT = "1"
+# Bumping CACHE_FORMAT discards every cached lookup: with geocoding on, the
+# cache refills over a few runs (the last good map stays up meanwhile); with
+# TRIP_GEOCODE=off, unpinned overnights hold the map until they're pinned.
+CACHE_FORMAT = "2"                     # 2: candidates filtered (see _pick)
+CANDIDATES = 5
+# Nominatim results that are whole areas, not a point to drive to: their
+# centre can be far from anything ("Monterey, California" ranks Monterey
+# County, in the hills near King City, above the city).
+AREA_TYPES = {"country", "state", "state_district", "province", "region", "county"}
+# What the start and the overnights -- always towns, and the route's
+# skeleton -- may resolve to; anything else (a hotel named after the town)
+# isn't the town. Other places (stops, hikes, souvenir shops) may be anything
+# but an area.
+TOWN_CATEGORIES = {"place", "boundary"}
 
 # Limits, applied while parsing, before any lookup or ordering.
 MAX_DAYS = 60
@@ -409,13 +422,13 @@ class Geocoder:
         self.backing_off = False          # a network failure paused lookups
 
     @staticmethod
-    def _key(query: str, box) -> str:
+    def _key(query: str, box, town: bool) -> str:
         return query.lower() + (f"|{box[0]:.1f},{box[1]:.1f},{box[2]:.1f},{box[3]:.1f}"
-                                if box else "|us")
+                                if box else "|us") + ("|town" if town else "")
 
-    def lookup(self, query: str, box=None):
+    def lookup(self, query: str, box=None, town: bool = False):
         """-> (lat, lon) | None (not found) | "pending" (not looked up yet)."""
-        key = self._key(query, box)
+        key = self._key(query, box, town)
         self.used.add(key)
         hit = self.cache.get(key)
         now = time.time()
@@ -438,7 +451,7 @@ class Geocoder:
         self.cache["_last_request_at"] = now
         self.dirty = True
         self.save()                       # record the request before making it
-        params = {"q": query, "format": "jsonv2", "limit": "1", "countrycodes": "us"}
+        params = {"q": query, "format": "jsonv2", "limit": str(CANDIDATES), "countrycodes": "us"}
         if box:   # (N, W, S, E) -> viewbox=lon1,lat1,lon2,lat2, rounded outward to 0.1
             n, e = (math.ceil(v * 10) / 10 for v in (box[0], box[3]))
             w, s_ = (math.floor(v * 10) / 10 for v in (box[1], box[2]))
@@ -462,14 +475,12 @@ class Geocoder:
             self.backing_off = True
             self.dirty = True
             return "pending"
-        try:
-            lat, lon = float(data[0]["lat"]), float(data[0]["lon"])
-            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-                raise ValueError
-        except (IndexError, KeyError, TypeError, ValueError):
+        hit = _pick(data, town)
+        if hit is None:
             self.cache[key] = {"miss": True, "at": now}
             self.dirty = True
             return None
+        lat, lon = hit
         self.cache[key] = {"lat": round(lat, 5), "lon": round(lon, 5), "at": now}
         self.dirty = True
         return self.cache[key]["lat"], self.cache[key]["lon"]
@@ -483,6 +494,33 @@ class Geocoder:
         if self.dirty:
             _write(self.path, json.dumps(self.cache, separators=(",", ":")))
             self.dirty = False
+
+
+def _pick(results: list, town: bool):
+    """The first usable candidate's (lat, lon), or None. Skips areas, for a
+    town anything that isn't a place, and malformed entries."""
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        meta = [r.get(k) for k in ("addresstype", "type", "category")]
+        if not all(v is None or isinstance(v, str) for v in meta):
+            continue                     # malformed: lists/objects aren't hashable
+        addresstype, kind, category = meta
+        if addresstype in AREA_TYPES or kind in AREA_TYPES:
+            continue
+        if town and category not in TOWN_CATEGORIES:
+            continue
+        coords = r.get("lat"), r.get("lon")
+        if not all(isinstance(v, (str, int, float)) and not isinstance(v, bool)
+                   for v in coords):
+            continue                     # missing, or JSON true/false
+        try:
+            lat, lon = float(coords[0]), float(coords[1])
+        except (ValueError, OverflowError):
+            continue
+        if -90 <= lat <= 90 and -180 <= lon <= 180:     # also rejects NaN
+            return lat, lon
+    return None
 
 
 def _box(points, pad=NEARBY_PAD_DEGREES):
@@ -526,7 +564,7 @@ def _locate(place: Place, geo: Geocoder, box) -> str | None:
     use_box = None if place.has_state and place.kind != "hike" else box
     if use_box is None and not place.has_state:
         return "it has no state and the day's route isn't placed yet"
-    res = geo.lookup(place.query, use_box)
+    res = geo.lookup(place.query, use_box, town=place.required)
     if res == "disabled":
         return "lookups are turned off (TRIP_GEOCODE=off); pin it with [lat, lon]"
     if res == "pending":
