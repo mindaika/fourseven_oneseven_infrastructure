@@ -7,6 +7,13 @@ auth story across the site, with two deliberate differences:
   which adds a round trip to each call and makes every endpoint unavailable
   whenever Auth0 is unreachable. Keys rotate rarely; a TTL cache with a forced
   refresh on unknown `kid` keeps rotation working without the per-request cost.
+  Forced refreshes are rate-limited: the `kid` comes from an UNVERIFIED
+  header, so without a cooldown anyone could send made-up key ids and make
+  every request wait on Auth0.
+  Failed fetches back off too: during an Auth0 outage at most one request per
+  backoff window waits on the timeout. The rest use the last good key set if
+  there is one (stale keys still verify tokens signed with them), or get a
+  503 immediately.
 
 * No query-parameter token fallback. That exists in dancetrak so `<video>` and
   `<img>` elements can authenticate, which this JSON API never needs -- and
@@ -25,7 +32,14 @@ from flask import request
 from jose import jwt
 
 JWKS_TTL_SECONDS = 3600
-_jwks_cache: dict[str, Any] = {"fetched_at": 0.0, "keys": None}
+# Minimum gap between refreshes forced by an unknown kid. Auth0 publishes a
+# new key before signing with it, so a real rotation is picked up by the
+# first unknown-kid request after the cooldown (or by the hourly TTL).
+JWKS_FORCED_REFRESH_COOLDOWN_SECONDS = 300
+JWKS_FETCH_TIMEOUT_SECONDS = 5
+JWKS_FAILURE_BACKOFF_SECONDS = 30
+_jwks_cache: dict[str, Any] = {
+    "fetched_at": 0.0, "keys": None, "forced_at": 0.0, "failed_at": 0.0}
 
 
 class AuthError(Exception):
@@ -36,21 +50,51 @@ class AuthError(Exception):
 
 def _fetch_jwks(force: bool = False) -> dict:
     now = time.time()
-    if (not force and _jwks_cache["keys"] is not None
+    cached = _jwks_cache["keys"]
+    if (not force and cached is not None
             and now - _jwks_cache["fetched_at"] < JWKS_TTL_SECONDS):
-        return _jwks_cache["keys"]
+        return cached
+    if now - _jwks_cache["failed_at"] < JWKS_FAILURE_BACKOFF_SECONDS:
+        return _stale_or_unavailable(cached)
     domain = environ["AUTH0_DOMAIN"]
-    with urlopen(f"https://{domain}/.well-known/jwks.json", timeout=10) as r:
-        keys = json.loads(r.read())
-    _jwks_cache.update(fetched_at=now, keys=keys)
+    try:
+        with urlopen(f"https://{domain}/.well-known/jwks.json",
+                     timeout=JWKS_FETCH_TIMEOUT_SECONDS) as r:
+            keys = json.loads(r.read())
+    except Exception:                    # noqa: BLE001 -- any failure backs off
+        _jwks_cache["failed_at"] = now
+        return _stale_or_unavailable(cached)
+    _jwks_cache.update(fetched_at=now, keys=keys, failed_at=0.0)
     return keys
 
 
+def _stale_or_unavailable(cached: dict | None) -> dict:
+    if cached is not None:
+        return cached
+    raise AuthError("Identity provider unreachable; try again shortly", 503)
+
+
+def _find_key(jwks: dict, kid: str) -> dict | None:
+    for key in jwks.get("keys", []):
+        if key.get("kid") == kid:
+            return {k: key[k] for k in ("kty", "kid", "use", "n", "e")}
+    return None
+
+
 def _rsa_key_for(kid: str) -> dict:
-    for attempt in (False, True):        # retry once, forcing a refresh
-        for key in _fetch_jwks(force=attempt).get("keys", []):
-            if key["kid"] == kid:
-                return {k: key[k] for k in ("kty", "kid", "use", "n", "e")}
+    if not kid:
+        raise AuthError("Token header has no key id", 401)
+    key = _find_key(_fetch_jwks(), kid)
+    if key is not None:
+        return key
+    # Unknown kid: maybe a rotation, maybe a forged token. Refresh at most once
+    # per cooldown; otherwise reject from the cache without calling Auth0.
+    now = time.time()
+    if now - _jwks_cache["forced_at"] >= JWKS_FORCED_REFRESH_COOLDOWN_SECONDS:
+        _jwks_cache["forced_at"] = now
+        key = _find_key(_fetch_jwks(force=True), kid)
+        if key is not None:
+            return key
     raise AuthError("Unable to find appropriate signing key", 401)
 
 
