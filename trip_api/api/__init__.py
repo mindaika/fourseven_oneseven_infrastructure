@@ -1,14 +1,16 @@
 """trip-api: serves the P2P2027 trip documents to allowlisted Auth0 users.
 
-The documents live in the private expert-spoon repo, bind-mounted read-only at
-TRIP_DOCS_DIR. They are read per request, so `git pull` there publishes an
-edit without rebuilding the frontend or this image, and nothing from them is
-ever compiled into the public JavaScript bundle.
+The documents come from the private expert-spoon repo. The host's
+sync-trip-docs.sh cron job validates them and copies just the published files
+into a directory bind-mounted read-only at TRIP_DOCS_DIR; the repo itself is
+never mounted. They are read per request, so a publish needs no rebuild or
+restart, and nothing from them is compiled into the public JavaScript bundle.
 """
 from __future__ import annotations
 
 import logging
 import os
+import stat
 from pathlib import Path
 
 from flask import Flask, Response, abort, jsonify
@@ -22,12 +24,37 @@ DOCS = {
     "budget": "budget.md",
 }
 
+# Same limit as infrastructure/scripts/sync-trip-docs.sh.
+MAX_DOC_BYTES = 1024 * 1024
+
 log = logging.getLogger("trip-api")
 
 
 def _allowed_subs() -> frozenset[str]:
     raw = os.environ.get("TRIP_ALLOWED_SUBS", "")
     return frozenset(s.strip() for s in raw.split(",") if s.strip())
+
+
+def _read_doc(path: Path) -> str | None:
+    """The document's text, or None unless it is a regular file of sane size.
+
+    The sync job already publishes only validated regular files; this is
+    defence in depth. O_NOFOLLOW refuses a symlink at the final component, and
+    fstat on the opened descriptor checks the file actually read.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:                      # missing, symlink (ELOOP), unreadable
+        return None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DOC_BYTES:
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as f:
+        try:
+            return f.read(MAX_DOC_BYTES + 1).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
 
 def create_app() -> Flask:
@@ -61,9 +88,8 @@ def create_app() -> Flask:
         filename = DOCS.get(name)
         if filename is None:
             abort(404)
-        try:
-            text = (docs_dir / filename).read_text(encoding="utf-8")
-        except FileNotFoundError:
+        text = _read_doc(docs_dir / filename)
+        if text is None:
             abort(404)
         return Response(text, mimetype="text/markdown",
                         headers={"Cache-Control": "private, no-store"})

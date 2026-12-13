@@ -137,8 +137,8 @@ services:
           memory: 128M
 
   # trip-api - P2P2027 trip documents (tracker, budget) for allowlisted users.
-  # Reads the private expert-spoon checkout at request time; `git pull` there
-  # publishes an edit. The host port is loopback-only, for the Vite dev
+  # Reads the copies that infrastructure/scripts/sync-trip-docs.sh (cron)
+  # validates and publishes from expert-spoon; the repo itself isn't mounted. The host port is loopback-only, for the Vite dev
   # server (scripts/dev.sh); production traffic comes through nginx.
   trip-api:
     build:
@@ -146,7 +146,7 @@ services:
       dockerfile: Dockerfile
     container_name: trip-api
     restart: unless-stopped
-    # The checkout's files are mode 600, owned by mindaika (1000).
+    # The published files are mode 600, owned by mindaika (1000).
     user: "1000:1000"
     environment:
       - AUTH0_DOMAIN=${AUTH0_DOMAIN}
@@ -161,7 +161,9 @@ services:
     ports:
       - "127.0.0.1:5008:5008"
     volumes:
-      - /home/mindaika/Source/expert-spoon:/data:ro
+      # Must exist before `up` (run the sync script once), or Docker creates
+      # it root-owned.
+      - /home/mindaika/.local/share/p2p2027-docs:/data:ro
     networks:
       - apps_network
     healthcheck:
