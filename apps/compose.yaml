@@ -155,6 +155,9 @@ services:
       # read the documents. Empty = nobody; refused ids are logged.
       - TRIP_ALLOWED_SUBS=${TRIP_ALLOWED_SUBS:-}
       - TRIP_DOCS_DIR=/data
+      # uid 1000 has no home in the image; gunicorn puts its control socket
+      # under $HOME, which would otherwise be the unwritable /.
+      - HOME=/tmp
     ports:
       - "127.0.0.1:5008:5008"
     volumes:
