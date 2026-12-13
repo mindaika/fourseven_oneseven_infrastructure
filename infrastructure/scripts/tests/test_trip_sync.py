@@ -303,6 +303,9 @@ class FakeNominatim:
 
     def __init__(self):
         self.fail, self.queries = False, []
+        # name -> results ranked above the PLACES hit, as Nominatim ranks
+        # Monterey County above Monterey: (lat, lon, addresstype, category).
+        self.ahead = {}
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -315,13 +318,16 @@ class FakeNominatim:
                 outer.queries.append(q)
                 if outer.fail:
                     self.send_response(503); self.end_headers(); return
-                hit = PLACES.get(q["q"].lower())
-                if hit and q.get("bounded") == "1":
+                hits = list(outer.ahead.get(q["q"].lower(), []))
+                if q["q"].lower() in PLACES:
+                    hits.append((*PLACES[q["q"].lower()], "town", "place"))
+                if q.get("bounded") == "1":
                     x1, y1, x2, y2 = (float(x) for x in q["viewbox"].split(","))
-                    if not (min(y1, y2) <= hit[0] <= max(y1, y2)
-                            and min(x1, x2) <= hit[1] <= max(x1, x2)):
-                        hit = None
-                body = json.dumps([{"lat": str(hit[0]), "lon": str(hit[1])}] if hit else []).encode()
+                    hits = [h for h in hits if min(y1, y2) <= h[0] <= max(y1, y2)
+                            and min(x1, x2) <= h[1] <= max(x1, x2)]
+                hits = hits[:int(q.get("limit", "1"))]
+                body = json.dumps([{"lat": str(a), "lon": str(b), "addresstype": k,
+                                    "category": c} for a, b, k, c in hits]).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -558,6 +564,84 @@ class TrackerGenerateTests(unittest.TestCase):
         spot = next(w for w in doc["waypoints"] if w["name"] == "Secret Spot")
         self.assertEqual((spot["lat"], spot["lon"]), (44.1, -123.7))
         self.assertFalse(any("Secret" in q["q"] for q in self.nom.queries))
+
+    def test_area_results_skipped(self):
+        # The county is ranked first; the town after it is the one used.
+        self.nom.ahead["bravo, oregon"] = [(44.5, -122.0, "county", "boundary")]
+        self.nom.ahead["only an area"] = [(44.1, -123.8, "region", "place")]
+        self.md.write_text(TRACKER.replace("Lookout Point", "Only An Area"))
+        _, doc = self.gen()
+        bravo = next(w for w in doc["waypoints"] if w["name"] == "Bravo, OR")
+        self.assertEqual((bravo["lat"], bravo["lon"]), (43.0, -124.0))
+        self.assertFalse(any(w["name"] == "Only An Area" for w in doc["waypoints"]))
+        self.assertTrue(any("Only An Area" in w and "pin it" in w
+                            for w in self.status()["warnings"]))
+
+    def test_malformed_candidate_skipped(self):
+        self.nom.ahead["bravo, oregon"] = [("nan", -122.0, "town", "place"),
+                                           ("x", -122.0, "town", "place"),
+                                           (95.0, -122.0, "town", "place")]
+        _, doc = self.gen()
+        bravo = next(w for w in doc["waypoints"] if w["name"] == "Bravo, OR")
+        self.assertEqual((bravo["lat"], bravo["lon"]), (43.0, -124.0))
+
+    def test_town_never_resolves_to_a_business(self):
+        # A town only matches places, never, say, a hotel named after it.
+        self.nom.ahead["bravo, oregon"] = [(44.5, -122.0, "hotel", "tourism")]
+        _, doc = self.gen()
+        bravo = next(w for w in doc["waypoints"] if w["name"] == "Bravo, OR")
+        self.assertEqual((bravo["lat"], bravo["lon"]), (43.0, -124.0))
+
+    def test_town_matching_only_a_business_holds(self):
+        self.nom.ahead["hotelville, california"] = [(40.5, -123.0, "building", "tourism")]
+        self.md.write_text(TRACKER.replace("Delta or Echo, CA", "Hotelville, CA"))
+        _, doc = self.gen()
+        self.assertIsNone(doc)
+        self.assertIn("Hotelville, CA", self.status()["held"])
+
+    def test_souvenir_shop_and_stop_may_be_businesses(self):
+        # Only the start and overnights must be towns; a shop is a shop.
+        self.nom.ahead["rock shop, foxtrot, nevada"] = [(39.02, -119.02, "shop", "shop")]
+        self.nom.ahead["charlie, california"] = [(42.5, -123.0, "attraction", "tourism")]
+        _, doc = self.gen()
+        shop = next(w for w in doc["waypoints"] if w["name"] == "Rock Shop, Foxtrot, NV")
+        self.assertEqual((shop["lat"], shop["lon"]), (39.02, -119.02))
+        charlie = next(w for w in doc["waypoints"] if w["name"] == "Charlie, CA")
+        self.assertEqual((charlie["lat"], charlie["lon"]), (42.5, -123.0))
+
+    def test_same_name_as_stop_and_overnight_cached_apart(self):
+        # "Charlie, CA" as a stop may be a business; as an overnight it must
+        # be the town, so the two lookups must not share a cache entry.
+        self.nom.ahead["charlie, california"] = [(42.5, -123.0, "attraction", "tourism")]
+        self.md.write_text(
+            TRACKER.replace("Lookout Point → Bravo", "Charlie, CA → Bravo")
+            .replace("Charlie, CA (pass through) → Delta or Echo, CA", "Charlie, CA")
+            .replace("Delta or Echo, CA → Foxtrot", "Charlie, CA → Foxtrot"))
+        _, doc = self.gen()
+        got = {(w["kind"], w["lat"], w["lon"]) for w in doc["waypoints"]
+               if w["name"] == "Charlie, CA"}
+        self.assertEqual(got, {("stop", 42.5, -123.0), ("overnight", 42.0, -124.0)})
+
+    def test_malformed_metadata_skipped(self):
+        self.nom.ahead["bravo, oregon"] = [(44.5, -122.0, ["town"], "place"),
+                                           (44.6, -122.0, "town", {"a": 1})]
+        _, doc = self.gen()
+        bravo = next(w for w in doc["waypoints"] if w["name"] == "Bravo, OR")
+        self.assertEqual((bravo["lat"], bravo["lon"]), (43.0, -124.0))
+
+    def test_pick_rejects_odd_coordinates(self):
+        good = {"lat": "43.0", "lon": "-124.0", "category": "place"}
+        for bad in ({"lat": True, "lon": False}, {"lat": 10 ** 400, "lon": 0},
+                    {"lat": "1e999", "lon": "0"}, {"lat": None, "lon": "0"}, {"lon": "0"}):
+            self.assertEqual(trip_tracker._pick([dict(bad, category="place"), good], town=True),
+                             (43.0, -124.0), bad)
+
+    def test_non_town_may_be_any_non_area_result(self):
+        # Hikes and viewpoints aren't places; a tourism result is fine.
+        self.nom.ahead["fern trail"] = [(44.25, -123.85, "tourism", "tourism")]
+        _, doc = self.gen()
+        fern = next(w for w in doc["waypoints"] if w["name"] == "Fern Trail")
+        self.assertEqual((fern["lat"], fern["lon"]), (44.25, -123.85))
 
     def test_address_never_sent(self):
         self.md.write_text(TRACKER.replace("Bravo, OR", "12 Main St, Bravo, OR"))
