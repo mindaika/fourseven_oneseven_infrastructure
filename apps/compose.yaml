@@ -136,6 +136,43 @@ services:
           cpus: '0.1'
           memory: 128M
 
+  # trip-api - P2P2027 trip documents (tracker, budget) for allowlisted users.
+  # Reads the private expert-spoon checkout at request time; `git pull` there
+  # publishes an edit. The host port is loopback-only, for the Vite dev
+  # server (scripts/dev.sh); production traffic comes through nginx.
+  trip-api:
+    build:
+      context: /home/mindaika/Source/fourseven_oneseven_infrastructure/trip_api
+      dockerfile: Dockerfile
+    container_name: trip-api
+    restart: unless-stopped
+    # The checkout's files are mode 600, owned by mindaika (1000).
+    user: "1000:1000"
+    environment:
+      - AUTH0_DOMAIN=${AUTH0_DOMAIN}
+      - AUTH0_AUDIENCE=${AUTH0_AUDIENCE}
+      # Comma-separated Auth0 user ids (e.g. google-oauth2|1234...) allowed to
+      # read the documents. Empty = nobody; refused ids are logged.
+      - TRIP_ALLOWED_SUBS=${TRIP_ALLOWED_SUBS:-}
+      - TRIP_DOCS_DIR=/data
+    ports:
+      - "127.0.0.1:5008:5008"
+    volumes:
+      - /home/mindaika/Source/expert-spoon:/data:ro
+    networks:
+      - apps_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5008/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
+
 networks:
   apps_network:
     name: apps_network
