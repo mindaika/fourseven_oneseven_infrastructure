@@ -1,4 +1,4 @@
-"""Regression tests for trip_route.py and sync-trip-docs.sh.
+"""Regression tests for trip_route.py, trip_tracker.py and sync-trip-docs.sh.
 
 Synthetic data only; no network: OSRM is a local fake server and the "GitHub"
 remote is a local bare repo.
@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -250,6 +251,378 @@ class RouteTests(unittest.TestCase):
         self.assertLessEqual(self.out.stat().st_size, 20_000)
 
 
+# --------------------------------------------------------------- tracker --
+
+TRACKER = """# Test trip
+
+## Working itinerary
+
+|Day|Date (2030)|Start → overnight destination|Drive estimate|Dog hike / exercise|Lodging / status|
+|---|---|---|---|---|---|
+|1|Wed May 1|Alpha, OR → Lookout Point → Bravo, OR|TBD|Fern Trail · 2 mi; optional loop|Unbooked · planned|
+|2|Thu May 2|Bravo, OR → Charlie, CA (pass through) → Delta or Echo, CA|TBD|Hike TBD|Booked · Airbnb|
+|3|Fri May 3|Delta or Echo, CA → Foxtrot, NV (route TBD)|TBD|TBD|Unbooked · tentative|
+
+|Date|Post-drive plan|
+|---|---|
+|Sat May 4|Unpack|
+
+### Souvenir and memorable-stop tracker
+
+|Date / day|Hike or place visited|Town / state|Magnet|Sticker|Memory / note|
+|---|---|---|---|---|---|
+|Day 3|Rock Shop|Foxtrot, NV|☑|☐|Got one|
+|Thu May 2|Giant Spoon|TBD|☐|☐||
+|Someday|Big Ball|Golf, NV|☐|☐||
+|TBD|TBD|TBD|☐|☐|Plan as stops become specific|
+"""
+
+# Fake gazetteer: name -> (lat, lon). The route runs north to south.
+PLACES = {
+    "alpha, oregon": (45.0, -123.0), "bravo, oregon": (43.0, -124.0),
+    "lookout point": (44.0, -123.9), "fern trail": (44.2, -123.8),
+    "charlie, california": (42.0, -124.0), "delta, california": (40.0, -124.0),
+    "foxtrot, nevada": (39.0, -119.0), "rock shop, foxtrot, nevada": (39.01, -119.01),
+    "giant spoon": (41.0, -124.0),
+}
+
+
+def pinned(md: str) -> str:
+    """The tracker with every place pinned (no lookups needed)."""
+    for name, (lat, lon) in [("Alpha, OR", (45.0, -123.0)), ("Bravo, OR", (43.0, -124.0)),
+                             ("Lookout Point", (44.0, -123.9)), ("Fern Trail", (44.2, -123.8)),
+                             ("Charlie, CA", (42.0, -124.0)), ("Delta or Echo, CA", (40.0, -124.0)),
+                             ("Foxtrot, NV (route TBD)", (39.0, -119.0)),
+                             ("Rock Shop", (39.01, -119.01)), ("Giant Spoon", (41.0, -124.0))]:
+        md = md.replace(name, f"{name} [{lat}, {lon}]")
+    return md
+
+
+class FakeNominatim:
+    """Stand-in for nominatim.openstreetmap.org, honouring bounded viewboxes."""
+
+    def __init__(self):
+        self.fail, self.queries = False, []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                from urllib.parse import parse_qs, urlparse
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                outer.queries.append(q)
+                if outer.fail:
+                    self.send_response(503); self.end_headers(); return
+                hit = PLACES.get(q["q"].lower())
+                if hit and q.get("bounded") == "1":
+                    x1, y1, x2, y2 = (float(x) for x in q["viewbox"].split(","))
+                    if not (min(y1, y2) <= hit[0] <= max(y1, y2)
+                            and min(x1, x2) <= hit[1] <= max(x1, x2)):
+                        hit = None
+                body = json.dumps([{"lat": str(hit[0]), "lon": str(hit[1])}] if hit else []).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/search"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+import trip_tracker  # noqa: E402
+
+
+def kinds(places):
+    return [(p.kind, p.name) for p in places]
+
+
+class TrackerParseTests(unittest.TestCase):
+    def test_parse(self):
+        start, start_date, days, warnings = trip_tracker.parse(TRACKER)
+        self.assertEqual(start.name, "Alpha, OR")
+        self.assertEqual(start_date.isoformat(), "2030-05-01")
+        self.assertEqual(sorted(days), [1, 2, 3])
+        d1 = days[1]
+        self.assertEqual(d1["overnight"].name, "Bravo, OR")
+        self.assertEqual(kinds(d1["stops"]), [("stop", "Lookout Point")])
+        self.assertEqual(kinds(d1["extras"]), [("hike", "Fern Trail")])
+        self.assertEqual(d1["extras"][0].note, "2 mi; optional loop")
+        d2 = days[2]
+        self.assertEqual(d2["overnight"].name, "Delta, CA")            # "X or Y, ST"
+        self.assertIn("or Echo, CA", d2["overnight"].note)
+        self.assertEqual(d2["overnight"].status, "booked")
+        self.assertEqual(kinds(d2["stops"]), [("stop", "Charlie, CA")])
+        self.assertEqual(d2["stops"][0].note, "pass through")
+        self.assertNotIn("hike", [p.kind for p in d2["extras"]])       # "Hike TBD"
+        self.assertEqual(days[3]["overnight"].status, "planned")       # "Unbooked"
+        self.assertEqual(days[3]["overnight"].note, "route TBD")
+        magnets = [(d, p.name, p.note) for d in days for p in days[d]["extras"] if p.kind == "magnet"]
+        self.assertIn((3, "Rock Shop, Foxtrot, NV", "Magnet collected"), magnets)
+        self.assertIn((2, "Giant Spoon", None), magnets)              # matched by date
+        self.assertTrue(any("Big Ball" in w for w in warnings))       # no usable day
+        self.assertEqual(trip_tracker.Place("Alpha, OR", "stop", 1).query, "Alpha, Oregon")
+
+    def test_pin(self):
+        p = trip_tracker.Place("Lookout Point [44.25, -123.95] (viewpoint)", "stop", 1)
+        self.assertEqual((p.name, p.pin, p.note), ("Lookout Point", (44.25, -123.95), "viewpoint"))
+
+    def test_continuity_warning(self):
+        md = TRACKER.replace("|2|Thu May 2|Bravo, OR", "|2|Thu May 2|Zulu, OR")
+        self.assertTrue(any("Day 2 starts at 'Zulu, OR'" in w for w in trip_tracker.parse(md)[3]))
+
+    def test_booked(self):
+        for lodging, status in [("Booked · Airbnb", "booked"), ("Unbooked", "planned"),
+                                ("Not booked yet", "planned"), ("no booking", "planned"),
+                                ("Not yet booked", "planned"), ("Booked; no deposit", "booked")]:
+            md = TRACKER.replace("Booked · Airbnb", lodging)
+            self.assertEqual(trip_tracker.parse(md)[2][2]["overnight"].status, status, lodging)
+
+    def test_bad_day_numbers_hold(self):
+        for old, new, why in [("|2|Thu May 2|", "|two|Thu May 2|", "day 'two'"),
+                              ("|3|Fri May 3|", "|99|Fri May 3|", "expected Day 3"),
+                              ("|3|Fri May 3|", "|2|Fri May 3|", "listed twice"),
+                              ("|1|Wed May 1|", "|0|Wed May 1|", "expected Day 1")]:
+            with self.assertRaises(trip_tracker.Hold, msg=new) as cm:
+                trip_tracker.parse(TRACKER.replace(old, new))
+            self.assertIn(why, str(cm.exception))
+
+    def test_out_of_order_rows_hold(self):
+        lines = TRACKER.splitlines(keepends=True)
+        i2 = next(i for i, l in enumerate(lines) if l.startswith("|2|"))
+        lines[i2], lines[i2 + 1] = lines[i2 + 1], lines[i2]          # rows 1, 3, 2
+        with self.assertRaises(trip_tracker.Hold) as cm:
+            trip_tracker.parse("".join(lines))
+        self.assertIn("Day 3 comes after Day 1", str(cm.exception))
+
+    def test_dates_out_of_step_hold(self):
+        with self.assertRaises(trip_tracker.Hold) as cm:
+            trip_tracker.parse(TRACKER.replace("|3|Fri May 3|", "|3|Fri May 10|"))
+        self.assertIn("Day 3 is dated", str(cm.exception))
+
+    def test_blank_line_inside_itinerary_holds(self):
+        for gap in ("\n", "\n\n", "\n   \n"):
+            md = TRACKER.replace("Airbnb|\n|3|", "Airbnb|\n" + gap + "|3|")
+            self.assertNotEqual(md, TRACKER)
+            with self.assertRaises(trip_tracker.Hold, msg=repr(gap)) as cm:
+                trip_tracker.parse(md)
+            self.assertIn("cut short by a blank line", str(cm.exception))
+        # A separate table after a blank line (with its own header) is fine.
+        self.assertEqual(len(trip_tracker.parse(TRACKER)[2]), 3)
+
+    def test_escaped_pipe(self):
+        md = TRACKER.replace("Fern Trail · 2 mi", r"Fern \| Moss Trail · 2 mi")
+        _, _, days, _ = trip_tracker.parse(md)
+        self.assertEqual(days[1]["extras"][0].name, "Fern | Moss Trail")
+        self.assertEqual(days[1]["overnight"].status, "planned")       # columns not shifted
+
+    def test_limits(self):
+        many = " → ".join(f"Stop {i}" for i in range(20))
+        md = TRACKER.replace("Lookout Point", many)
+        _, _, days, warnings = trip_tracker.parse(md)
+        self.assertEqual(len(days[1]["stops"]), trip_tracker.MAX_STOPS_PER_DAY)
+        self.assertEqual(days[1]["overnight"].name, "Bravo, OR")
+        self.assertTrue(any("first 12 stops" in w for w in warnings))
+        rows = "".join(f"|Day 1|Shop {i}|TBD|☐|☐||\n" for i in range(150))
+        md = TRACKER.replace("|TBD|TBD|TBD|", rows + "|TBD|TBD|TBD|")
+        _, _, days, warnings = trip_tracker.parse(md)
+        self.assertLessEqual(len(days[1]["stops"]) + len(days[1]["extras"]),
+                             trip_tracker.MAX_STOPS_PER_DAY)
+
+    def test_query_rules(self):
+        P = trip_tracker.Place
+        self.assertIsNone(P("Cape Perpetua", "stop", 1).query_problem())
+        self.assertIn("street address", P("330 Elm Road, Concord, NH", "stop", 1).query_problem())
+        self.assertIsNotNone(P("Home 123 Main St, OR", "stop", 1).query_problem())
+        self.assertIsNotNone(P("x" * 101, "stop", 1).query_problem())
+        self.assertIsNotNone(P("Spot <script>", "stop", 1).query_problem())
+
+    def test_no_itinerary_holds(self):
+        with self.assertRaises(trip_tracker.Hold):
+            trip_tracker.parse("# nothing here\n")
+
+    def test_no_dates_holds(self):
+        with self.assertRaises(trip_tracker.Hold):
+            trip_tracker.parse(TRACKER.replace("Date (2030)", "Date"))
+
+
+class TrackerGenerateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.nom = FakeNominatim()
+        self.saved = {k: getattr(trip_tracker, k) for k in
+                      ("NOMINATIM_URL", "REQUEST_GAP_SECONDS", "GEOCODE_ENABLED")}
+        trip_tracker.NOMINATIM_URL = self.nom.url
+        trip_tracker.REQUEST_GAP_SECONDS = 0
+        self.md = self.tmp / "trip-tracker.md"
+        self.md.write_text(TRACKER)
+        self.out = self.tmp / "waypoints.json"
+        self.status_file = self.tmp / "waypoints-status.json"
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(trip_tracker, k, v)
+        self.nom.close()
+        shutil.rmtree(self.tmp)
+
+    def gen(self):
+        rc = trip_tracker.run(self.md, self.out, self.tmp)
+        return rc, json.loads(self.out.read_text()) if self.out.exists() else None
+
+    def status(self):
+        return json.loads(self.status_file.read_text())
+
+    def test_generate(self):
+        rc, doc = self.gen()
+        self.assertEqual(rc, 0)
+        trip_route.validate(doc)
+        self.assertNotIn("_warnings", doc)
+        wps = [(w["day"], w["kind"], w["name"]) for w in doc["waypoints"]]
+        # Day 1: the hike is fitted in where it adds the least distance.
+        self.assertEqual(wps[:4], [(0, "start", "Alpha, OR"), (1, "hike", "Fern Trail"),
+                                   (1, "stop", "Lookout Point"), (1, "overnight", "Bravo, OR")])
+        self.assertIn((3, "magnet", "Rock Shop, Foxtrot, NV"), wps)
+        self.assertEqual(doc["start_date"], "2030-05-01")
+        # Places without a state are searched only near the day's route.
+        lookout = next(q for q in self.nom.queries if q["q"] == "Lookout Point")
+        self.assertEqual(lookout.get("bounded"), "1")
+        self.assertTrue(all(q.get("countrycodes") == "us" for q in self.nom.queries))
+        st = self.status()
+        self.assertIsNone(st["held"])
+        self.assertTrue(any("Big Ball" in w for w in st["warnings"]))
+
+    def test_written_stop_order_kept(self):
+        # Mid Spot is south of Lookout Point but is written first: order kept.
+        self.md.write_text(TRACKER.replace("→ Lookout Point →",
+                                           "→ Mid Spot [43.5, -123.5] → Lookout Point →"))
+        _, doc = self.gen()
+        names = [w["name"] for w in doc["waypoints"] if w["kind"] == "stop" and w["day"] == 1]
+        self.assertEqual(names, ["Mid Spot", "Lookout Point"])
+
+    def test_missing_optional_stop_is_a_warning(self):
+        self.md.write_text(TRACKER.replace("Lookout Point", "Nowhere Point"))
+        rc, doc = self.gen()
+        self.assertEqual(rc, 0)
+        self.assertNotIn("Nowhere Point", [w["name"] for w in doc["waypoints"]])
+        self.assertTrue(any("'Nowhere Point' left off" in w for w in self.status()["warnings"]))
+
+    def test_malformed_day_holds_last_map(self):
+        self.gen()
+        before = self.out.read_text()
+        self.md.write_text(TRACKER.replace("|2|Thu May 2|", "|two|Thu May 2|"))
+        self.gen()
+        self.assertEqual(self.out.read_text(), before)
+        self.assertIn("day 'two'", self.status()["held"])
+
+    def test_blank_line_truncation_holds_last_map(self):
+        self.gen()
+        before = self.out.read_text()
+        self.md.write_text(TRACKER.replace("Airbnb|\n|3|", "Airbnb|\n\n|3|"))
+        self.gen()
+        self.assertEqual(self.out.read_text(), before)
+        self.assertIn("cut short by a blank line", self.status()["held"])
+
+    def test_out_of_order_holds_last_map(self):
+        self.gen()
+        before = self.out.read_text()
+        lines = TRACKER.splitlines(keepends=True)
+        i2 = next(i for i, l in enumerate(lines) if l.startswith("|2|"))
+        lines[i2], lines[i2 + 1] = lines[i2 + 1], lines[i2]
+        self.md.write_text("".join(lines))
+        self.gen()
+        self.assertEqual(self.out.read_text(), before)
+        self.assertIn("in order", self.status()["held"])
+
+    def test_viewbox_is_coarse(self):
+        self.gen()
+        box = next(q for q in self.nom.queries if q["q"] == "Lookout Point")["viewbox"]
+        self.assertTrue(all(re.fullmatch(r"-?\d+\.\d", v) for v in box.split(",")), box)
+
+    def test_missing_overnight_holds_last_map(self):
+        self.gen()
+        before = self.out.read_text()
+        self.md.write_text(TRACKER.replace("Bravo, OR", "Nowhere, OR"))
+        self.assertEqual(self.gen()[0], 0)
+        self.assertEqual(self.out.read_text(), before)
+        self.assertIn("Day 1's overnight 'Nowhere, OR'", self.status()["held"])
+
+    def test_pinned_place_is_not_looked_up(self):
+        self.md.write_text(TRACKER.replace("Lookout Point", "Secret Spot [44.1, -123.7]"))
+        _, doc = self.gen()
+        spot = next(w for w in doc["waypoints"] if w["name"] == "Secret Spot")
+        self.assertEqual((spot["lat"], spot["lon"]), (44.1, -123.7))
+        self.assertFalse(any("Secret" in q["q"] for q in self.nom.queries))
+
+    def test_address_never_sent(self):
+        self.md.write_text(TRACKER.replace("Bravo, OR", "12 Main St, Bravo, OR"))
+        self.gen()
+        self.assertFalse(any("Main" in q["q"] for q in self.nom.queries))
+        self.assertIn("street address", self.status()["held"])
+        self.assertFalse(self.out.exists())
+
+    def test_geocoding_off(self):
+        trip_tracker.GEOCODE_ENABLED = False
+        self.gen()
+        self.assertEqual(self.nom.queries, [])
+        self.assertIn("TRIP_GEOCODE=off", self.status()["held"])
+        self.md.write_text(pinned(TRACKER))
+        _, doc = self.gen()
+        self.assertEqual(self.nom.queries, [])
+        self.assertIn("Rock Shop", " ".join(w["name"] for w in doc["waypoints"]))
+
+    def test_rate_limit_persists_across_runs(self):
+        trip_tracker.REQUEST_GAP_SECONDS = 10_000
+        self.gen()
+        self.assertEqual(len(self.nom.queries), 1)                      # one, then pending
+        self.assertIn("hasn't been looked up yet", self.status()["held"])
+        self.gen()
+        self.assertEqual(len(self.nom.queries), 1)                      # gap remembered
+        self.assertFalse(self.out.exists())
+
+    def test_cached_and_unchanged(self):
+        self.gen()
+        n, mtime = len(self.nom.queries), self.out.stat().st_mtime_ns
+        rc, _ = self.gen()
+        self.assertEqual((rc, len(self.nom.queries)), (0, n))          # all cached
+        self.assertEqual(self.out.stat().st_mtime_ns, mtime)           # not rewritten
+
+    def test_outage_backs_off_and_recovers(self):
+        self.nom.fail = True
+        rc, doc = self.gen()
+        self.assertEqual((rc, doc), (0, None))
+        self.assertIn("hasn't been looked up yet", self.status()["held"])
+        self.assertEqual(len(self.nom.queries), 1)                      # backed off at once
+        self.gen()
+        self.assertEqual(len(self.nom.queries), 1)                      # still backing off
+        self.nom.fail = False
+        cache = self.tmp / f"geocode-cache-v{trip_tracker.CACHE_FORMAT}.json"
+        c = json.loads(cache.read_text()); c["_failed_at"] -= trip_tracker.FAILURE_BACKOFF_SECONDS + 1
+        cache.write_text(json.dumps(c))
+        _, doc = self.gen()
+        self.assertIsNotNone(doc)
+        self.assertIsNone(self.status()["held"])
+
+    def test_tracker_without_itinerary_keeps_last_map(self):
+        self.gen()
+        before = self.out.read_text()
+        self.md.write_text("# Rewritten without the table\n")
+        self.assertEqual(trip_tracker.main(["generate", str(self.md), str(self.out), str(self.tmp)]), 0)
+        self.assertEqual(self.out.read_text(), before)
+        self.assertIn("no itinerary table", self.status()["held"])
+
+    def test_unreadable_tracker_is_operational(self):
+        self.assertEqual(trip_tracker.main(
+            ["generate", str(self.tmp / "missing.md"), str(self.out), str(self.tmp)]), 2)
+
+
+# ------------------------------------------------------------------ sync --
+
 def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -266,24 +639,22 @@ class SyncTests(unittest.TestCase):
         w = t / "work"
         git("config", "user.email", "t@t", cwd=w)
         git("config", "user.name", "t", cwd=w)
-        (w / "trip-tracker.md").write_text("# tracker v1\n")
+        (w / "trip-tracker.md").write_text(pinned(TRACKER))
         (w / "budget.md").write_text("# budget v1\n")
-        (w / "waypoints.json").write_text(json.dumps(GOOD))
         self.commit("v1")
         git("clone", "-q", "origin.git", "checkout", cwd=t)
         (t / "key").write_text("dummy")            # local remote: ssh unused
-        # git wrapper that can fail `cat-file blob` on demand.
         (t / "bin").mkdir()
+        # git wrapper that can fail `cat-file blob` on demand.
         wrapper = t / "bin" / "git"
         wrapper.write_text('#!/bin/bash\n'
                            'if [ -e "$FAIL_CATFILE" ] && [[ " $* " == *" cat-file blob "* ]]; then exit 128; fi\n'
                            f'exec {shutil.which("git")} "$@"\n')
         wrapper.chmod(0o755)
-        # python3 wrapper that can make the waypoints validator fail
-        # operationally (exit 2) on demand.
+        # python3 wrapper that can make waypoint generation fail (exit 2).
         py = t / "bin" / "python3"
         py.write_text('#!/bin/bash\n'
-                      'if [ -e "$FAIL_VALIDATE" ] && [[ " $* " == *" validate "* ]]; then exit 2; fi\n'
+                      'if [ -e "$FAIL_GENERATE" ] && [[ " $* " == *" generate "* ]]; then exit 2; fi\n'
                       f'exec {shutil.which("python3")} "$@"\n')
         py.chmod(0o755)
 
@@ -297,13 +668,14 @@ class SyncTests(unittest.TestCase):
         git("commit", "-qm", msg, cwd=w)
         git("push", "-q", "origin", "main", cwd=w)
 
-    def run_sync(self):
+    def run_sync(self, **extra):
         t = self.tmp
         env = {"HOME": str(t), "PATH": f"{t / 'bin'}:/usr/bin:/bin",
                "TRIP_DOCS_REPO": str(t / "checkout"), "TRIP_DOCS_PUBLISH_DIR": str(t / "pub"),
                "TRIP_DOCS_STATE_DIR": str(t / "state"), "TRIP_DOCS_SSH_KEY": str(t / "key"),
-               "TRIP_ROUTE_OSRM_URL": self.osrm.url, "FAIL_CATFILE": str(t / "fail-catfile"),
-               "FAIL_VALIDATE": str(t / "fail-validate")}
+               "TRIP_ROUTE_OSRM_URL": self.osrm.url, "TRIP_GEOCODE": "off",
+               "FAIL_CATFILE": str(t / "fail-catfile"), "FAIL_GENERATE": str(t / "fail-generate"),
+               **extra}
         return subprocess.run(["bash", str(SYNC)], env=env, capture_output=True).returncode
 
     def pub(self, name):
@@ -312,12 +684,45 @@ class SyncTests(unittest.TestCase):
     def log(self):
         return (self.tmp / "state" / "sync.log").read_text()
 
-    def test_publish_and_route(self):
+    def test_publish_generate_and_route(self):
         self.assertEqual(self.run_sync(), 0)
         self.assertEqual(self.pub("budget.md"), "# budget v1\n")
-        self.assertTrue(json.loads(self.pub("route.json"))["complete"])
-        for f in ("budget.md", "waypoints.json", "route.json"):
+        wps = json.loads(self.pub("waypoints.json"))
+        self.assertIn("Bravo, OR", [w["name"] for w in wps["waypoints"]])
+        route = json.loads(self.pub("route.json"))
+        self.assertTrue(route["complete"])
+        self.assertEqual(len(route["legs"]), 3)
+        self.assertIsNone(json.loads(self.pub("waypoints-status.json"))["held"])
+        for f in ("budget.md", "waypoints.json", "waypoints-status.json", "route.json"):
             self.assertEqual(oct((self.tmp / "pub" / f).stat().st_mode & 0o777), "0o600")
+
+    def test_routing_off_sends_nothing_to_osrm(self):
+        self.run_sync()
+        self.assertTrue((self.tmp / "pub" / "route.json").exists())
+        n = self.osrm.calls
+        self.assertEqual(self.run_sync(TRIP_ROUTING="off"), 0)
+        self.assertEqual(self.osrm.calls, n)
+        self.assertFalse((self.tmp / "pub" / "route.json").exists())
+        self.assertTrue((self.tmp / "pub" / "waypoints.json").exists())
+
+    def test_tracker_edit_updates_map(self):
+        self.run_sync()
+        (self.tmp / "work" / "trip-tracker.md").write_text(
+            pinned(TRACKER).replace("Foxtrot, NV (route TBD) [39.0, -119.0]", "Golf, NV [38.5, -118.5]"))
+        self.commit("new overnight")
+        self.assertEqual(self.run_sync(), 0)
+        names = [w["name"] for w in json.loads(self.pub("waypoints.json"))["waypoints"]]
+        self.assertIn("Golf, NV", names)
+        self.assertNotIn("Foxtrot, NV", names)
+        route = json.loads(self.pub("route.json"))
+        self.assertEqual(route["legs"][-1]["to"], "Golf, NV")
+
+    def test_repo_waypoints_file_is_ignored(self):
+        (self.tmp / "work" / "waypoints.json").write_text(json.dumps(GOOD))
+        self.commit("stray file")
+        self.run_sync()
+        names = [w["name"] for w in json.loads(self.pub("waypoints.json"))["waypoints"]]
+        self.assertNotIn("Charlie", names)                  # from GOOD, not the tracker
 
     def test_git_read_failure_never_publishes_empty_file(self):
         self.run_sync()
@@ -333,29 +738,18 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.pub("budget.md"), "# budget v2\n")
         self.assertEqual(list((self.tmp / "pub").glob(".*")), [])  # no temp files left
 
-    def test_validator_operational_failure_is_retried_not_rejected(self):
+    def test_generation_failure_keeps_map_and_retries(self):
         self.run_sync()
-        (self.tmp / "work" / "budget.md").write_text("# budget v4\n")
-        self.commit("v4")
-        (self.tmp / "fail-validate").touch()
+        before = self.pub("waypoints.json")
+        (self.tmp / "work" / "trip-tracker.md").write_text(
+            pinned(TRACKER).replace("Foxtrot, NV (route TBD) [39.0, -119.0]", "Golf, NV [38.5, -118.5]"))
+        self.commit("edit")
+        (self.tmp / "fail-generate").touch()
         self.assertNotEqual(self.run_sync(), 0)
-        self.assertEqual(self.pub("budget.md"), "# budget v1\n")
-        self.assertFalse((self.tmp / "state" / "rejected-commit").exists())
-        (self.tmp / "fail-validate").unlink()
+        self.assertEqual(self.pub("waypoints.json"), before)
+        (self.tmp / "fail-generate").unlink()
         self.assertEqual(self.run_sync(), 0)
-        self.assertEqual(self.pub("budget.md"), "# budget v4\n")
-
-    def test_invalid_waypoints_rejected_once(self):
-        self.run_sync()
-        d = copy.deepcopy(GOOD); d["waypoints"][1]["kind"] = "trail"
-        (self.tmp / "work" / "waypoints.json").write_text(json.dumps(d))
-        (self.tmp / "work" / "budget.md").write_text("# budget v3\n")
-        self.commit("bad")
-        self.assertNotEqual(self.run_sync(), 0)
-        self.assertEqual(self.pub("budget.md"), "# budget v1\n")   # nothing published
-        lines = self.log().count("rejected")
-        self.run_sync()
-        self.assertEqual(self.log().count("rejected"), lines)      # logged once
+        self.assertIn("Golf, NV", self.pub("waypoints.json"))
 
     def test_symlink_rejected(self):
         self.run_sync()
@@ -365,14 +759,6 @@ class SyncTests(unittest.TestCase):
         self.assertNotEqual(self.run_sync(), 0)
         self.assertEqual(self.pub("budget.md"), "# budget v1\n")
         self.assertIn("not a regular file", self.log())
-
-    def test_waypoints_removed_withdraws_map_data(self):
-        self.run_sync()
-        (self.tmp / "work" / "waypoints.json").unlink()
-        self.commit("rm")
-        self.assertEqual(self.run_sync(), 0)
-        self.assertFalse((self.tmp / "pub" / "waypoints.json").exists())
-        self.assertFalse((self.tmp / "pub" / "route.json").exists())
 
 
 if __name__ == "__main__":

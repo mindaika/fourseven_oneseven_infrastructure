@@ -18,13 +18,14 @@ from flask import Flask, Response, abort, jsonify
 from .auth import AuthError, requires_auth
 
 # URL name -> (published file, media type). A fixed map, so a request can
-# never name an arbitrary path. waypoints/route feed the map page; route.json
-# is built by trip_route.py on the host.
+# never name an arbitrary path. waypoints/status/route feed the map page and
+# are generated on the host from the tracker (trip_tracker.py, trip_route.py).
 DOCS = {
     "tracker": ("trip-tracker.md", "text/markdown"),
     "budget": ("budget.md", "text/markdown"),
     "waypoints": ("waypoints.json", "application/json"),
     "route": ("route.json", "application/json"),
+    "status": ("waypoints-status.json", "application/json"),
 }
 
 # Same limit as infrastructure/scripts/sync-trip-docs.sh.

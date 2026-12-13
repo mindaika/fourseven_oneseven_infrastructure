@@ -11,9 +11,13 @@
 #
 # A document is published only if, in origin/main, it is a regular
 # non-executable file (git mode 100644; a symlink is 120000), at most
-# MAX_BYTES, and valid UTF-8; waypoints.json (optional) must also pass
-# `trip_route.py validate`. Any failure leaves the previously published
+# MAX_BYTES, and valid UTF-8. Any failure leaves the previously published
 # copies in place.
+#
+# The map's waypoints.json is GENERATED from the published trip-tracker.md
+# (trip_tracker.py; the tracker is the system of record), then route.json
+# from it (trip_route.py). Both run every time, not only on a new commit, so
+# pending place lookups and failed routes are retried.
 #
 # Logs to $STATE_DIR/sync.log only when something is published or fails.
 
@@ -33,7 +37,7 @@ SSH_KEY="${TRIP_DOCS_SSH_KEY:-$HOME/.ssh/expert-spoon-deploy}"
 
 DOCS=(trip-tracker.md budget.md)
 # Published when present in the repo; also validated by trip_route.py.
-OPTIONAL_DOCS=(waypoints.json)
+TRACKER_TOOL="$SCRIPT_DIR/trip_tracker.py"
 ROUTE_TOOL="$SCRIPT_DIR/trip_route.py"
 MAX_BYTES=$((1024 * 1024))
 
@@ -89,7 +93,7 @@ fail() {
 # Stage one document from $commit into a temp file in $PUBLISH_DIR and set
 # STAGED_PATH. Returns 0 ok, 1 rejected, 2 operational failure.
 stage() {
-    local doc="$1" entry mode type size tmp msg rc
+    local doc="$1" entry mode type size tmp
     if ! entry="$(git -C "$REPO" ls-tree "$commit" -- "$doc")"; then
         fail "git ls-tree $doc"; return 2
     fi
@@ -117,21 +121,12 @@ stage() {
     if ! iconv -f UTF-8 -t UTF-8 "$tmp" >/dev/null 2>&1; then
         reject "$doc is not valid UTF-8"; return 1
     fi
-    if [ "$doc" = "waypoints.json" ]; then
-        rc=0
-        msg="$(python3 -I "$ROUTE_TOOL" validate "$tmp" 2>&1)" || rc=$?
-        if [ "$rc" -eq 1 ]; then
-            reject "waypoints.json: ${msg:0:300}"; return 1
-        elif [ "$rc" -ne 0 ]; then
-            fail "waypoints validator exited $rc: ${msg:0:200}"; return 2
-        fi
-    fi
     STAGED_PATH="$tmp"
 }
 
 # Validate every document before publishing any, so they stay in step.
 publish() {
-    local doc i entry
+    local doc i
     local -a names=() paths=()
     for f in "$last_file" "$rejected_file"; do
         if [ -f "$f" ] && [ "$(cat "$f")" = "$commit" ]; then
@@ -142,29 +137,12 @@ publish() {
         stage "$doc" || return 0
         names+=("$doc"); paths+=("$STAGED_PATH")
     done
-    # Optional documents: publish if present, withdraw if removed.
-    for doc in "${OPTIONAL_DOCS[@]}"; do
-        if ! entry="$(git -C "$REPO" ls-tree "$commit" -- "$doc")"; then
-            fail "git ls-tree $doc"; return 0
-        fi
-        if [ -z "$entry" ]; then
-            names+=("$doc"); paths+=("")
-            continue
-        fi
-        stage "$doc" || return 0
-        names+=("$doc"); paths+=("$STAGED_PATH")
-    done
     # Swap in each copy with an atomic rename; mktemp files are already mode
     # 600. A rename failure here can leave a mix of old and new files, so the
     # commit is not recorded and the next run publishes it again in full.
     for i in "${!names[@]}"; do
-        if [ -n "${paths[$i]}" ]; then
-            mv -f "${paths[$i]}" "$PUBLISH_DIR/${names[$i]}" \
-                || { fail "publishing ${names[$i]}"; return 0; }
-        else
-            rm -f "$PUBLISH_DIR/${names[$i]}" \
-                || { fail "withdrawing ${names[$i]}"; return 0; }
-        fi
+        mv -f "${paths[$i]}" "$PUBLISH_DIR/${names[$i]}" \
+            || { fail "publishing ${names[$i]}"; return 0; }
     done
     staged=()
     if ! echo "$commit" >"$last_file"; then
@@ -179,10 +157,22 @@ cleanup() { rm -f "${staged[@]}"; }
 trap cleanup EXIT
 publish
 
-# Driving routes for the map. Runs every time, not just on a new commit, so a
-# failed OSRM request is retried (the tool rate-limits its own retries and
-# does nothing when the route is already complete).
-if [ -f "$PUBLISH_DIR/waypoints.json" ]; then
+# Map waypoints, generated from the published tracker. If the start or an
+# overnight can't be placed the last good waypoints.json is kept; the reason
+# and any optional places left off go to waypoints-status.json (shown on the
+# map page). Sends place names, with a coarse search box around the day's
+# route for places without a state, to OpenStreetMap Nominatim unless
+# TRIP_GEOCODE=off; see "what leaves the Pi" in trip_tracker.py.
+if [ -f "$PUBLISH_DIR/trip-tracker.md" ]; then
+    timeout --kill-after=10s 150s python3 -I "$TRACKER_TOOL" generate \
+        "$PUBLISH_DIR/trip-tracker.md" "$PUBLISH_DIR/waypoints.json" "$STATE_DIR" || status=1
+fi
+
+# Driving routes (sends every waypoint's coordinates to the public OSRM
+# server; TRIP_ROUTING=off keeps them on the Pi and the map shows stops only).
+# The tool rate-limits its own retries and does nothing when the route is
+# already complete.
+if [ "${TRIP_ROUTING:-on}" != off ] && [ -f "$PUBLISH_DIR/waypoints.json" ]; then
     timeout --kill-after=10s 300s python3 -I "$ROUTE_TOOL" route \
         "$PUBLISH_DIR/waypoints.json" "$PUBLISH_DIR/route.json" "$STATE_DIR" || status=1
 else
