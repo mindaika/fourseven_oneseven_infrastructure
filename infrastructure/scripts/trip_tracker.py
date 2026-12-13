@@ -94,6 +94,7 @@ MAX_RESPONSE_BYTES = 256 * 1024
 MISS_RETRY_SECONDS = 7 * 24 * 3600     # a name not found is retried weekly
 FAILURE_BACKOFF_SECONDS = 30 * 60      # after a network failure
 TIME_BUDGET_SECONDS = 90               # per run; the rest is looked up next run
+SYNC_INTERVAL_MINUTES = 2              # cron interval, for the "places left" estimate
 NEARBY_PAD_DEGREES = 0.5               # search box around a day's route
 CACHE_FORMAT = "1"
 
@@ -405,6 +406,7 @@ class Geocoder:
         self.t0 = time.time()
         self.dirty = False
         self.used: set[str] = set()
+        self.backing_off = False          # a network failure paused lookups
 
     @staticmethod
     def _key(query: str, box) -> str:
@@ -424,6 +426,7 @@ class Geocoder:
         if not GEOCODE_ENABLED:
             return "disabled"
         if now - self.cache.get("_failed_at", 0) < FAILURE_BACKOFF_SECONDS:
+            self.backing_off = True
             return "pending"
         # Spacing is persisted, so it also holds across cron runs.
         wait = self.cache.get("_last_request_at", 0) + REQUEST_GAP_SECONDS - now
@@ -456,6 +459,7 @@ class Geocoder:
                 raise ValueError("unexpected response")
         except Exception:                # noqa: BLE001 -- back off, retry later
             self.cache["_failed_at"] = now
+            self.backing_off = True
             self.dirty = True
             return "pending"
         try:
@@ -526,7 +530,7 @@ def _locate(place: Place, geo: Geocoder, box) -> str | None:
     if res == "disabled":
         return "lookups are turned off (TRIP_GEOCODE=off); pin it with [lat, lon]"
     if res == "pending":
-        return "it hasn't been looked up yet (lookups are spaced out; retrying shortly)"
+        return PENDING
     if res is None:
         where = "in the US" if use_box is None else "near that day's route"
         return f"it couldn't be found {where}; pin it with [lat, lon]"
@@ -536,43 +540,74 @@ def _locate(place: Place, geo: Geocoder, box) -> str | None:
 
 # -------------------------------------------------------------- generating --
 
+PENDING = "pending"     # _locate: not looked up yet (spaced out, or paused)
+
+
+def _pending_summary(n: int, geo: Geocoder, what: str) -> str:
+    """One line for n places still waiting for a lookup."""
+    places = f"{n} place{'s' if n != 1 else ''}"
+    if geo.backing_off:
+        return (f"place lookups are paused after a network error and retry within "
+                f"{FAILURE_BACKOFF_SECONDS // 60} minutes ({places} left{what})")
+    per_run = max(1, TIME_BUDGET_SECONDS // max(REQUEST_GAP_SECONDS, 1))
+    minutes = math.ceil(n / per_run) * SYNC_INTERVAL_MINUTES
+    return f"looking up places: {places} left{what}, about {minutes} minutes"
+
+
 def generate(md: str, geo: Geocoder) -> tuple[dict, list[str]]:
     """-> (waypoints doc, warnings). Raises Hold to keep the last good map."""
     start, start_date, days, warnings = parse(md)
 
     # 1. The skeleton: start and every overnight, all required.
-    missing = []
+    # Real problems are listed by name; places merely waiting for a lookup
+    # are summarised as a count, so the notice stays short.
+    missing, pending = [], 0
     for p in [start] + [days[d]["overnight"] for d in sorted(days)]:
         why = _locate(p, geo, None)
-        if why:
+        if why == PENDING:
+            pending += 1
+        elif why:
             label = "the start" if p.kind == "start" else f"Day {p.day}'s overnight"
             missing.append(f"{label} '{p.name}': {why}")
-    if missing:
+    if missing or pending:
         geo.save()
-        raise Hold("; ".join(missing[:10]))
+        parts = missing[:10]
+        if len(missing) > 10:
+            parts.append(f"and {len(missing) - 10} more")
+        if pending:
+            parts.append(_pending_summary(pending, geo, ""))
+        raise Hold("; ".join(parts))
 
     # 2. Optional places, near each day's route.
     waypoints = [start]
     prev = start
+    pending = 0
     for day in sorted(days):
         d = days[day]
         box = _box([(prev.lat, prev.lon), (d["overnight"].lat, d["overnight"].lon)])
         route = [prev]
         for s in d["stops"]:                       # written order
             why = _locate(s, geo, box)
-            if why:
+            if why == PENDING:
+                pending += 1
+            elif why:
                 warnings.append(f"Day {day}: '{s.name}' left off the map: {why}")
             else:
                 route.append(s)
         route.append(d["overnight"])
         for s in d["extras"]:                      # fitted in where cheapest
             why = _locate(s, geo, box)
-            if why:
+            if why == PENDING:
+                pending += 1
+            elif why:
                 warnings.append(f"Day {day}: '{s.name}' left off the map: {why}")
             else:
                 _insert_cheapest(route, s)
         waypoints += route[1:]
         prev = d["overnight"]
+    if pending:
+        line = _pending_summary(pending, geo, " to add to the map")
+        warnings.insert(0, line[0].upper() + line[1:])
     geo.save(prune=True)
 
     doc = {
