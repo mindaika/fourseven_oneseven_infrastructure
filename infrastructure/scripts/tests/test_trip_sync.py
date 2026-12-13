@@ -580,10 +580,40 @@ class TrackerGenerateTests(unittest.TestCase):
         trip_tracker.REQUEST_GAP_SECONDS = 10_000
         self.gen()
         self.assertEqual(len(self.nom.queries), 1)                      # one, then pending
-        self.assertIn("hasn't been looked up yet", self.status()["held"])
+        held = self.status()["held"]
+        self.assertRegex(held, r"^looking up places: \d+ places left, about \d+ minutes$")
+        self.assertNotIn("Bravo", held)                                  # a count, not a list
         self.gen()
         self.assertEqual(len(self.nom.queries), 1)                      # gap remembered
         self.assertFalse(self.out.exists())
+
+    def test_pending_summary(self):
+        trip_tracker.REQUEST_GAP_SECONDS = 15
+        geo = trip_tracker.Geocoder(self.tmp)
+        self.assertEqual(trip_tracker._pending_summary(10, geo, ""),
+                         "looking up places: 10 places left, about 4 minutes")
+        self.assertEqual(trip_tracker._pending_summary(1, geo, ""),
+                         "looking up places: 1 place left, about 2 minutes")
+
+    def test_real_problem_named_alongside_pending_count(self):
+        trip_tracker.REQUEST_GAP_SECONDS = 10_000
+        self.md.write_text(pinned(TRACKER).replace("Bravo, OR [43.0, -124.0]", "12 Main St, OR"))
+        self.gen()
+        held = self.status()["held"]
+        self.assertIn("Day 1's overnight '12 Main St, OR'", held)
+        self.assertNotIn("looking up", held)                             # all else pinned
+
+    def test_pending_optional_stops_are_one_warning(self):
+        md = pinned(TRACKER).replace("Lookout Point [44.0, -123.9]", "Lookout Point") \
+                            .replace("Fern Trail [44.2, -123.8]", "Fern Trail")
+        self.md.write_text(md)
+        trip_tracker.REQUEST_GAP_SECONDS = 10_000
+        _, doc = self.gen()
+        self.assertIsNotNone(doc)                                        # map not held
+        w = self.status()["warnings"]
+        self.assertTrue(w[0].startswith("Looking up places: "), w)
+        self.assertIn("to add to the map", w[0])
+        self.assertFalse(any("Lookout" in x or "Fern" in x for x in w))
 
     def test_cached_and_unchanged(self):
         self.gen()
@@ -596,7 +626,7 @@ class TrackerGenerateTests(unittest.TestCase):
         self.nom.fail = True
         rc, doc = self.gen()
         self.assertEqual((rc, doc), (0, None))
-        self.assertIn("hasn't been looked up yet", self.status()["held"])
+        self.assertIn("paused after a network error", self.status()["held"])
         self.assertEqual(len(self.nom.queries), 1)                      # backed off at once
         self.gen()
         self.assertEqual(len(self.nom.queries), 1)                      # still backing off
