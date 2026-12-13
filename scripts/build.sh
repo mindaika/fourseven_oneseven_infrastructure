@@ -16,7 +16,7 @@ FRONTEND_DIST="$FRONTEND_DIR/dist"
 if [ ! -d "$FRONTEND_DIST" ] || [ -z "$(ls -A "$FRONTEND_DIST" 2>/dev/null)" ]; then
     echo "⚠️  Frontend not built yet!"
     echo "Building frontend..."
-    cd "$FRONTEND_DIR" && npm install && npm run build
+    cd "$FRONTEND_DIR" && yarn install --frozen-lockfile && yarn build
 fi
 
 # Build backend services

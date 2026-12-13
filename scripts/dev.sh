@@ -29,4 +29,4 @@ echo ""
 echo "Press Ctrl+C to stop the frontend dev server."
 echo "Run 'docker compose down' in apps/ and infrastructure/ to stop backend services."
 echo ""
-cd "$FRONTEND_DIR" && npm run dev
+cd "$FRONTEND_DIR" && yarn dev
