@@ -24,6 +24,10 @@ SOURCE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 REPO="${TRIP_DOCS_REPO:-$SOURCE_DIR/expert-spoon}"
 PUBLISH_DIR="${TRIP_DOCS_PUBLISH_DIR:-$HOME/.local/share/p2p2027-docs}"
 STATE_DIR="${TRIP_DOCS_STATE_DIR:-$HOME/.local/state/sync-trip-docs}"
+# Read-only deploy key for expert-spoon (GitHub repo Settings -> Deploy keys).
+# It can't push, or reach any other repo, so this unattended job never holds
+# the personal key.
+SSH_KEY="${TRIP_DOCS_SSH_KEY:-$HOME/.ssh/expert-spoon-deploy}"
 
 DOCS=(trip-tracker.md budget.md)
 MAX_BYTES=$((1024 * 1024))
@@ -38,8 +42,14 @@ flock -n 9 || exit 0
 
 # Never wait on a prompt or a dead connection: a hung fetch would hold the
 # lock and silently stop every later run.
+# Only the deploy key: IdentitiesOnly and no agent, so ssh can't fall back to
+# the personal key. Host key must already be in known_hosts.
+if [ ! -r "$SSH_KEY" ]; then
+    echo "$(ts) failed: deploy key $SSH_KEY is missing or unreadable"
+    exit 1
+fi
 export GIT_TERMINAL_PROMPT=0
-export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15"
+export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes"
 if ! timeout --kill-after=10s 60s git -C "$REPO" fetch -q origin main; then
     echo "$(ts) failed: fetch from origin timed out or errored"
     exit 1
